@@ -35,6 +35,7 @@ mind-the-gap/
 ├── bags_assessment/          # BAGS quality grading
 ├── gap_analysis/             # Taxon-centric gap analysis (HPC-optimised)
 ├── dtol_processing/          # Darwin Tree of Life status matching
+├── macroinvert_processing/   # Freshwater macroinvertebrate COI gap analysis (RICT / freshbase / morpho lists)
 ├── uksi_processing/          # UK Species Inventory processing
 │   ├── uksi_db/              # SQLite database pipeline (import/export)
 │   ├── jncc_mapping/         # Map JNCC taxa to UKSI TVKs
@@ -72,6 +73,7 @@ mind-the-gap/
 | `gap_analysis.py` | `gap_analysis/` | HPC-optimised taxon-centric gap analysis. Loads a species list with synonyms, scans records for matches, detects BIN/OTU sharing, and assigns BAGS grades and traffic-light status. Supports parallel processing. |
 | `sh-run_gap_analysis.sh` | `gap_analysis/` | SLURM batch job submission script for running gap_analysis.py on HPC clusters. |
 | `dtol_status.py` | `dtol_processing/` | Matches Darwin Tree of Life genome sequencing metadata against a UKSI species list. Maps DToL pipeline stages to traffic-light status colours. |
+| `macroinvert_gap_analysis.py` | `macroinvert_processing/` | Maps freshwater macroinvertebrate taxon lists (freshbase, RICT TL1-5, morphological identifications) to UKSI and summarises COI gap status per species and per reported taxon (any barcoded descendant = covered). Writes one linked Excel workbook. |
 
 ### UKSI Processing
 

@@ -13,3 +13,6 @@ uksi_processing/uksi_db/uksi.db-shm
 bold_processing/bold_ncbi_merge/bold_ncbi_rbcl_merged_otu.tsv
 bold_processing/bold_ncbi_merge/bold_ncbi_rbcl_merged.tsv
 *.db
+
+# macroinvert_processing: Catalogue of Life API cache (large, regenerable)
+macroinvert_processing/col_cache.json
