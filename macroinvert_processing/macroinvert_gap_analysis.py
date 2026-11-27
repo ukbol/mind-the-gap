@@ -8,12 +8,14 @@ Author: Ben Price / Claude, 2026-10-22
 """
 import argparse, sys
 import pandas as pd, sqlite3, re, os
+from collections import defaultdict
 
 ap=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('--uksi-db',required=True,help='UKSI SQLite database built by uksi_processing (e.g. uksi_processing/uksi_db/20260915/uksi.db)')
 ap.add_argument('--gap',required=True,help='BOLD COI gap analysis TSV from gap_analysis.py (e.g. final_result/2026-09-15_bold_coi_gap_analysis.tsv)')
 ap.add_argument('--rict',required=True,help='RICT taxon list TSV (columns incl. Taxonomic Level, NBN_Code, NBN_Name, Maitland_*, Furse_*)')
 ap.add_argument('--morpho',required=True,help='Morphological identifications TSV (columns Taxon, Phylum, Class, Order, Family, WHPT_Family)')
+ap.add_argument('--ea',default=None,help='Optional EA identification-level TSV (Row, Phylum, Class, Order/Subclass, Taxonomic group, BAU, WHPT, LIFE levels) - adds analysis 4')
 ap.add_argument('--output',required=True,help='Output .xlsx workbook')
 ap.add_argument('--col-cache',default=None,help='JSON cache of Catalogue of Life API responses (default: col_cache.json beside this script)')
 ap.add_argument('--offline',action='store_true',help='Do not query Catalogue of Life; use the cache only')
@@ -205,13 +207,22 @@ def resolve_rict(code,name):
 # ---------- Catalogue of Life fallback for UKSI taxa with no current descendants ----------
 import urllib.request, urllib.parse, json
 CACHE=args.col_cache or os.path.join(os.path.dirname(os.path.abspath(__file__)),'col_cache.json')
+import time, urllib.error
 colc=json.load(open(CACHE)) if os.path.exists(CACHE) else {}
+colc={k:v for k,v in colc.items() if 'error' not in v}     # never reuse failed calls
 def colget(u):
-    if u not in colc:
-        if args.offline: return {'error':'offline'}
-        try: colc[u]=json.load(urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'NHM-UKBOL'}),timeout=60))
-        except Exception as e: colc[u]={'error':str(e)}
-    return colc[u]
+    if u in colc: return colc[u]
+    if args.offline: return {'error':'offline'}
+    for attempt in range(8):                                   # ChecklistBank rate-limits (HTTP 429): back off and retry
+        try:
+            time.sleep(0.3)
+            colc[u]=json.load(urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'NHM-UKBOL'}),timeout=60)); return colc[u]
+        except urllib.error.HTTPError as e:
+            if e.code in (429,502,503,504): time.sleep(3*(attempt+1)); continue
+            return {'error':str(e)}
+        except Exception as e:
+            time.sleep(3); err=str(e)
+    return {'error':'gave up after retries'}
 CLB='https://api.checklistbank.org/dataset/3LR/nameusage/search?'
 def anc_tvk(t,rk):
     L=lin_all.get(t) or ''; parts=L.strip('\\').split('\\')
@@ -382,15 +393,147 @@ extra=pd.DataFrame({'taxon_version_key':miss.resolved_tvk,'organism_key':miss.re
     'uksi_synonyms':miss.resolved_tvk.map(syn_str),'fw_freshbase':'Y','gap_category':'Not in gap analysis (not a species/microspecies in UKSI, or redundant)'})
 s1=pd.concat([s1,extra],ignore_index=True)
 
+# =====================================================================
+# 4. EA identification levels: Business-as-Usual (BAU), WHPT and LIFE
+# =====================================================================
+s4u=s4s=lk_e=None; SCHEMES=['BAU','WHPT','LIFE']
+if args.ea:
+    ea=pd.read_csv(args.ea,sep='\t',dtype=str,encoding='utf-8')
+    ea=ea.apply(lambda s: s.str.replace('\xa0',' ').str.strip())
+    ea.columns=['Row','Phylum','Class','Order','Group','BAU','WHPT','LIFE']
+    ea['ea_note']=''
+    dup=ea.duplicated('Group',keep='first')
+    if dup.any(): print('EA list: dropped duplicate rows',ea.loc[dup,['Row','Group']].values.tolist())
+    ea=ea[~dup].copy()
+    ea.loc[ea.Group.eq('Ecnomidaea'),'ea_note']='source spelling "Ecnomidaea" corrected'
+    ea['Group']=ea.Group.replace({'Ecnomidaea':'Ecnomidae'})
+    for c in SCHEMES: ea[c]=ea[c].where(~ea[c].fillna('').isin(['N/A','NA','']),None)
+    # LIFE-scored taxa absent from the EA list (Extence et al. 1999; RICT WFD72C App. II). "Agelinidae" in the
+    # RICT table = Agelenidae, the former family of the water spider Argyroneta aquatica (now placed elsewhere in UKSI).
+    ADD=[('Margaritiferidae','Mollusca','Bivalvia'),('Mysidae','Arthropoda','Crustacea'),('Talitridae','Arthropoda','Crustacea'),
+         ('Chirocephalidae','Arthropoda','Crustacea'),('Triopsidae','Arthropoda','Crustacea'),('Argyroneta aquatica','Arthropoda','Arachnida')]
+    ea=pd.concat([ea,pd.DataFrame([dict(Row=f'added_{i+1}',Phylum=p,Class=c,Group=n,LIFE='Family',
+        ea_note='added: LIFE-scored (RICT WFD72C App. II) but absent from the EA list'+(' ("Agelinidae" = Agelenidae, water spider)' if n.startswith('Argyroneta') else ''))
+        for i,(n,p,c) in enumerate(ADD)])],ignore_index=True)
+    ea=ea.astype(object).where(ea.notna(),None)
+
+    def clean_group(n):
+        n=re.sub(r'\(\s*=\s*[^)]*\)','',n)                       # "(= synonym)"
+        n=n.replace('(including','(incl.').replace('Pedicidae','Pediciidae')
+        n=n.replace('(incl. non-native species)','(incl. Cambaridae)')  # EA sense: non-native crayfish (Procambarus, Faxonius)
+        return re.sub(r'\s+',' ',n).strip()
+    EXTRA={'Hydrobiidae':('Tateidae','EA sense: includes Tateidae (Potamopyrgus)')}
+    grec={}; gsp={}
+    for row in ea.itertuples():
+        nm=clean_group(row.Group)
+        unit,members,method,note,ut=resolve_name(nm)
+        if row.Group in EXTRA:
+            cc,_=lookup(EXTRA[row.Group][0]); c,_n=choose(cc,EXTRA[row.Group][0]) if cc else (None,'')
+            if c: members=members+[c]; note='; '.join(x for x in [note,EXTRA[row.Group][1]] if x)
+        rec=unit_record(unit,members,method,note,ut); grec[row.Group]=rec; gsp[row.Group]=set(desc(rec['COVX']))
+    if 'Ancylidae' in gsp and 'Planorbidae' in gsp:     # EA/WHPT sense: Planorbidae excl. Ancylus group
+        gsp['Planorbidae']-=gsp['Ancylidae']
+        grec['Planorbidae']['match_note']='; '.join(x for x in [grec['Planorbidae']['match_note'],'Ancylus group (Ancylidae) species excluded'] if x)
+    gen_of=gi.genus.to_dict()
+
+    # --- Chironomidae: subfamily / tribe of each species from Catalogue of Life (by genus, falling back to species)
+    def col_subfam_tribe(name):
+        r=colget(CLB+urllib.parse.urlencode({'q':name,'limit':10,'content':'SCIENTIFIC_NAME'}))
+        for x in r.get('result',[]):
+            u=x['usage']; cl=[c['name'] for c in x.get('classification',[])]
+            if u['name']['scientificName']!=name or 'Chironomidae' not in cl: continue
+            sf=next((c for c in cl if c.endswith('inae')),''); tr=next((c for c in cl if c.endswith('ini')),'')
+            sf={'Podominae':'Podonominae'}.get(sf,sf)      # COL misspelling
+            return sf,tr
+        return None
+    # genera COL places directly under Chironomidae (no subfamily) - standard placements
+    CHI_MANUAL={'Virgatanytarsus':('Chironominae','Tanytarsini'),'Stempellina':('Chironominae','Tanytarsini'),
+                'Diplocladius':('Orthocladiinae',''),'Hydrosmittia':('Orthocladiinae',''),'Schineriella':('Tanypodinae','Pentaneurini')}
+    CHI={}; _gc={}
+    for s in gsp.get('Chironomidae',set()):
+        gn=gen_of.get(s) or tname[s].split()[0]
+        if gn not in _gc: _gc[gn]=col_subfam_tribe(gn)
+        res=_gc[gn] if (_gc[gn] and _gc[gn][0]) else col_subfam_tribe(tname[s])
+        if not (res and res[0]) and gn in CHI_MANUAL: res=CHI_MANUAL[gn]
+        CHI[s]=res if res else ('','')
+    def chi_unit(s):
+        sf,tr=CHI.get(s,('',''))
+        if sf=='Chironominae' and tr in ('Chironomini','Tanytarsini'): return tr,'Tribe'
+        if sf: return sf,'Subfamily'
+        return 'Chironomidae (subfamily not resolved in COL)','Family'
+    json.dump(colc,open(CACHE,'w'))
+
+    TIPG={'Tipula','Dicranota','Pedicia','Pilaria','Antocha','Eloeophila','Hexatoma'}
+    PIS={'Pisidium','Euglesa','Odhneripisidium'}
+    urows=[]
+    def add_unit(scheme,row,lvl,ulevel,uname,utvk,S,note=''):
+        rec=grec[row.Group]
+        urows.append(dict(scheme=scheme,ea_row=row.Row,ea_phylum=row.Phylum,ea_class=row.Class,ea_order=row.Order,ea_group=row.Group,
+            ea_level_scored=lvl,unit_level=ulevel,unit_name=uname,unit_tvk=utvk,unit_note=note,ea_note=row.ea_note,
+            **{k:rec[k] for k in MAPCOLS},SPX=set(S)))
+    for row in ea.itertuples():
+        S=gsp[row.Group]; rec=grec[row.Group]
+        for sc in SCHEMES:
+            lvl=getattr(row,sc)
+            if not isinstance(lvl,str) or not lvl: continue
+            if sc=='BAU' and row.Group=='Sphaeriidae':
+                pis={s for s in S if gen_of.get(s) in PIS}
+                add_unit(sc,row,lvl,'Genus group','Pisidium s.l. (Pisidium, Euglesa, Odhneripisidium)','',pis,'EA: Pisidium identified to genus only')
+                for s in sorted(S-pis,key=lambda k:tname[k]): add_unit(sc,row,lvl,'Species',tname[s],s,{s})
+            elif sc=='BAU' and row.Group.startswith('Tipulidae'):
+                sp_=[s for s in S if gen_of.get(s) in TIPG]
+                for s in sorted(sp_,key=lambda k:tname[k]): add_unit(sc,row,lvl,'Species',tname[s],s,{s})
+                add_unit(sc,row,lvl,'Family group','Tipulidae (incl. Limoniidae, Cylindrotomidae & Pediciidae) - other genera','',S-set(sp_),
+                         'EA: family level except species of '+', '.join(sorted(TIPG)))
+            elif sc=='BAU' and row.Group=='Chironomidae':
+                grp=defaultdict(set)
+                for s in S: grp[chi_unit(s)].add(s)
+                for (u,ul),ss in sorted(grp.items()): add_unit(sc,row,lvl,ul,u,'',ss,'members assigned from Catalogue of Life classification')
+            elif lvl.lower().startswith('species') and rec['uksi_rank'] not in ('Species',):
+                if not S: add_unit(sc,row,lvl,'Family',row.Group,rec['uksi_recommended_tvk'],S,'no freshwater UKSI species found')
+                for s in sorted(S,key=lambda k:tname[k]): add_unit(sc,row,lvl,'Species',tname[s],s,{s})
+            else:
+                add_unit(sc,row,lvl,lvl,row.Group,rec['uksi_recommended_tvk'],S)
+    eu=pd.DataFrame(urows)
+    s4u=pd.concat([eu.drop(columns=['SPX']),pd.DataFrame([cover(s) for s in eu.SPX])],axis=1)
+
+    # unique species across the three schemes
+    sprow=defaultdict(lambda: defaultdict(set))
+    for r_ in eu.itertuples():
+        for s in r_.SPX: sprow[s][r_.scheme].add(f'{r_.unit_name} [{r_.unit_level}]'); sprow[s]['ea_group'].add(r_.ea_group)
+    e4=pd.DataFrame([{'taxon_version_key':s,'EA_group':'; '.join(sorted(d['ea_group'])),
+        **{f'{sc}_unit':'; '.join(sorted(d[sc])) for sc in SCHEMES},**{f'in_{sc}':YN(len(d[sc])>0) for sc in SCHEMES}} for s,d in sprow.items()])
+    CHIC={s:dict(chironomid_subfamily=v[0],chironomid_tribe=v[1]) for s,v in CHI.items()}
+    s4s=gap_block(set(e4.taxon_version_key)).merge(e4,on='taxon_version_key',how='left')
+    for k in ('chironomid_subfamily','chironomid_tribe'):
+        s4s.insert(s4s.columns.get_loc('genus')+1 if k.endswith('family') else s4s.columns.get_loc('chironomid_subfamily')+1,k,
+                   s4s.taxon_version_key.map(lambda t,k=k: CHIC.get(t,{}).get(k,'')))
+    # add to freshbase sheet
+    e4i=e4.set_index('taxon_version_key')
+    for k in ('chironomid_subfamily','chironomid_tribe'):
+        pos=s1.columns.get_loc('genus')+1 if k.endswith('family') else s1.columns.get_loc('chironomid_subfamily')+1
+        s1.insert(pos,k,s1.taxon_version_key.map(lambda t,k=k: CHIC.get(t,{}).get(k,'')))
+    for sc in SCHEMES:
+        s1.insert(s1.columns.get_loc('Morpho_reported_as_species')+1+SCHEMES.index(sc),f'EA_{sc}_unit',
+                  s1.taxon_version_key.map(lambda t,sc=sc: e4i[f'{sc}_unit'].get(t,'') if t in e4i.index else ''))
+    lk_e=pd.DataFrame([dict(source='EA BAU/WHPT/LIFE identification levels',source_code=r_.Row,source_name=r_.Group,
+        **{f'ea_{sc}':(getattr(r_,sc) if isinstance(getattr(r_,sc),str) else '') for sc in SCHEMES},ea_note=r_.ea_note,n_fw_species=len(gsp[r_.Group]),
+        **{k:grec[r_.Group][k] for k in MAPCOLS}) for r_ in ea.itertuples()])
+    print('EA units',s4u.groupby('scheme').covered_any_barcoded_descendant.value_counts().unstack(fill_value=0))
+    print('chironomid units',eu[(eu.scheme=='BAU')&(eu.ea_group=='Chironomidae')][['unit_name','unit_level']].assign(n=eu.SPX.map(len)).to_string())
+
 # linkage
 lk_r=ru[RICTCOLS+MAPCOLS].rename(columns={'NBN_Code':'source_code','NBN_Name':'source_name'}).assign(source='RICT taxon list June 2020')
 lk_m=mu[mor_cols+MAPCOLS].rename(columns={'Taxon':'source_name','Phylum':'source_phylum','Class':'source_class','Order':'source_order','Family':'source_family','WHPT_Family':'source_WHPT_family'}).assign(source='Morpho_data')
-lk=pd.concat([lk_r,lk_m],ignore_index=True)
+lk=pd.concat([lk_r,lk_m]+([lk_e] if lk_e is not None else []),ignore_index=True)
 lk=lk[['source']+[c for c in lk.columns if c!='source']]
 
 # synonyms
 recs_all=set(s1.taxon_version_key)|set(s2a.taxon_version_key)|set(s3s.taxon_version_key)
 for d in (ru,mu): recs_all|={x for c in d.COVX for x in c}
+if s4s is not None:
+    recs_all|=set(s4s.taxon_version_key)
+    for r_ in grec.values(): recs_all|=set(r_['COVX'])
 sy=la[la.RECOMMENDED_TAXON_VERSION_KEY.isin(recs_all)].copy()
 sy['is_recommended_name']=(sy.TAXON_VERSION_KEY==sy.RECOMMENDED_TAXON_VERSION_KEY).map(YN)
 sy=sy.rename(columns={'RECOMMENDED_TAXON_VERSION_KEY':'recommended_tvk','RECOMMENDED_SCIENTIFIC_NAME':'recommended_name','TAXON_VERSION_KEY':'name_tvk',
@@ -403,12 +546,12 @@ sy=sy[['recommended_tvk','recommended_name','name_tvk','name','authority','is_re
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter as CL
 SHEETS=[('1_Freshbase_species',s1),('2a_RICT_species_unique',s2a),('2a_RICT_species_by_unit',s2a_long),('2b_RICT_taxa_as_reported',s2b),
-        ('3_Morpho_taxa_as_reported',s3u),('3_Morpho_species',s3s),('Linkage_UKSI',lk),('UKSI_synonyms',sy)]
+        ('3_Morpho_taxa_as_reported',s3u),('3_Morpho_species',s3s)]+([('4_EA_units_as_scored',s4u),('4_EA_species',s4s)] if s4u is not None else [])+[('Linkage_UKSI',lk),('UKSI_synonyms',sy)]
 CATS=list(CAT.values())+['Not in gap analysis (not a species/microspecies in UKSI, or redundant)']
 README=[
  ('UKCEH DNA macroinvertebrates - COI barcode gap analysis',''),
  ('Built',pd.Timestamp.now().strftime('%Y-%m-%d')),
- ('UKSI',DB),('Gap analysis',args.gap),('RICT',args.rict),('Morphology',args.morpho),('Script','mind-the-gap/macroinvert_processing/macroinvert_gap_analysis.py'),
+ ('UKSI',DB),('Gap analysis',args.gap),('RICT',args.rict),('Morphology',args.morpho),('EA identification levels',args.ea or 'not supplied'),('Script','mind-the-gap/macroinvert_processing/macroinvert_gap_analysis.py'),
  ('',''),('KEYS',''),
  ('taxon_version_key','UKSI recommended TVK - the join key across every sheet. organism_key also given.'),
  ('uksi_recommended_tvk','For RICT/Morpho taxa: the recommended UKSI TVK the source taxon maps to (several, ; separated, for composites).'),
@@ -424,13 +567,16 @@ README=[
  ('2b_RICT_taxa_as_reported','One row per RICT taxon per TL, assessed at the level reported. Covered = at least one barcoded (species_status != no_records) freshwater UKSI species within it. Counts per gap category and lists of missing / interim-BIN / barcoded species.'),
  ('3_Morpho_taxa_as_reported','As 2b, for each taxon in Morpho_data.tsv.'),
  ('3_Morpho_species','Unique UKSI species contained in the morphological taxa.'),
- ('Linkage_UKSI','Source code/name -> UKSI mapping with method and notes, for RICT and Morpho.'),
+ ('4_EA_units_as_scored','One row per unit per EA scheme (BAU, WHPT, LIFE) at the level that scheme identifies it: species rows where BAU scores a family to species; family/class/phylum units otherwise; BAU Pisidium s.l. (genus group), crane-fly family group plus species of the seven named genera, and Chironomidae split into Tanypodinae, Diamesinae, Prodiamesinae, Orthocladiinae, Chironomini, Tanytarsini and other subfamilies. Coverage columns as 2b.'),
+ ('4_EA_species','Unique UKSI freshwater species within the EA list, with the BAU/WHPT/LIFE unit each falls in, in_BAU/in_WHPT/in_LIFE flags and chironomid subfamily/tribe (from Catalogue of Life).'),
+ ('Linkage_UKSI','Source code/name -> UKSI mapping with method and notes, for RICT, Morpho and the EA list.'),
  ('UKSI_synonyms','All Latin UKSI names (recommended and synonyms) for every TVK used in this workbook.'),
  ('',''),('METHOD NOTES',''),
  ('Descendant species','Taken from the UKSI lineage. Restricted to freshwater taxa: freshbase OR UKSI freshwater flag OR UKCEH freshwater list (any one). A species reported directly is always kept.'),
  ('RICT NBN codes','Used when the UKSI name for the code agrees with the RICT name. 74 NBNSYS0100... codes are UKSI TVKs of unrelated organisms (e.g. Lymnaeidae -> a moth); these and the 65 <NEW-CODE> taxa were resolved by name. See match_method / match_note.'),
  ('Groups / composites','Reported as a single unit. "X group" with no UKSI equivalent is mapped to the nominal taxon X (flagged). "(incl. ...)" composites are split into their component families for coverage.'),
  ('Redundant UKSI taxa','UKSI flags some names redundant with no current children (chironomid subfamilies/tribes, crane fly subgenera, Ancylidae, Naididae s.str., Hydracarina). Member genera/species came from Catalogue of Life (ChecklistBank 3LR) matched back to UKSI, or a manual mapping: Hydracarina -> Hydrachnidiae; RICT Pyralidae -> Acentropinae. Nominotypical subgenera, e.g. Limnophila (Limnophila), resolve to the whole genus.'),
+ ('EA list (analysis 4)','Families in EA (traditional) sense: Hydrobiidae includes Tateidae (Potamopyrgus); Astacidae includes non-native crayfish (Cambaridae); Ancylidae = Ancylus group (Ancylus, Ferrissia) and is excluded from Planorbidae. Duplicate rows (second Pleidae) dropped; "Ecnomidaea" read as Ecnomidae. LIFE-only additions from RICT WFD72C App. II: Margaritiferidae, Mysidae, Talitridae, Chirocephalidae, Triopsidae and Argyroneta aquatica ("Agelinidae" = Agelenidae). Chironomid species placed in subfamily/tribe from the Catalogue of Life classification of their genus; Chironominae outside Chironomini/Tanytarsini stays at subfamily. Five genera that COL lists without a subfamily were placed manually: Virgatanytarsus and Stempellina (Tanytarsini), Diplocladius and Hydrosmittia (Orthocladiinae), Schineriella (Tanypodinae).'),
  ('Not assessable','Some taxa have no UKSI species in the gap file (covered = "No UKSI species in gap file"): several oligochaetes flagged redundant in UKSI, Aeolosoma/Aeolosomatidae, Simulium species complexes (UKSI Species group with no linked species) and families with no freshwater-flagged species. These need a direct BOLD check.'),
 ]
 
@@ -498,7 +644,25 @@ with pd.ExcelWriter(OUT,engine='openpyxl') as w:
     s='3_Morpho_species'; cc=q(s)+'$'+hdr[s]['gap_category']+':$'+hdr[s]['gap_category']
     ws.cell(r,1,'Analysis 3 - UKSI freshwater species within morphological taxa').font=B; r+=1; hdr_row(['Gap category','Species']); a0=r
     for cat in CATS[:-1]: ws.cell(r,1,cat); ws.cell(r,2,f'=COUNTIF({cc},A{r})'); r+=1
-    ws.cell(r,1,'Total').font=B; ws.cell(r,2,f'=SUM(B{a0}:B{r-1})').font=B
+    ws.cell(r,1,'Total').font=B; ws.cell(r,2,f'=SUM(B{a0}:B{r-1})').font=B; r+=2
+    if s4u is not None:
+        s='4_EA_units_as_scored'; cov=q(s)+'$'+hdr[s]['covered_any_barcoded_descendant']+':$'+hdr[s]['covered_any_barcoded_descendant']
+        scc=q(s)+'$'+hdr[s]['scheme']+':$'+hdr[s]['scheme']
+        ws.cell(r,1,'Analysis 4 - EA units at the level each scheme identifies them').font=B; r+=1; hdr_row(['Outcome']+SCHEMES)
+        for lab,crit in [('Units (total)',None),('Covered (Y)','Y'),('Not covered (N)','N'),('No UKSI species in gap file','No UKSI species in gap file')]:
+            ws.cell(r,1,lab)
+            for i,t in enumerate(SCHEMES): ws.cell(r,2+i,f'=COUNTIF({scc},"{t}")' if crit is None else f'=COUNTIFS({scc},"{t}",{cov},"{crit}")')
+            r+=1
+        r+=1
+        s='4_EA_species'; cc=q(s)+'$'+hdr[s]['gap_category']+':$'+hdr[s]['gap_category']
+        ws.cell(r,1,'Analysis 4 - UKSI freshwater species within EA taxa, by scheme').font=B; r+=1; hdr_row(['Gap category','Any scheme']+SCHEMES); a0=r
+        for cat in CATS[:-1]:
+            ws.cell(r,1,cat); ws.cell(r,2,f'=COUNTIF({cc},$A{r})')
+            for i,t in enumerate(SCHEMES):
+                tc=q(s)+'$'+hdr[s]['in_'+t]+':$'+hdr[s]['in_'+t]; ws.cell(r,3+i,f'=COUNTIFS({cc},$A{r},{tc},"Y")')
+            r+=1
+        ws.cell(r,1,'Total').font=B
+        for i in range(4): ws.cell(r,2+i,f'=SUM({CL(2+i)}{a0}:{CL(2+i)}{r-1})').font=B
     ws.column_dimensions['A'].width=60
     for i in range(2,8): ws.column_dimensions[CL(i)].width=12
 print('WROTE',OUT)
@@ -506,3 +670,6 @@ for n,d in SHEETS: print(n,d.shape)
 print(s2b.groupby('TL').covered_any_barcoded_descendant.value_counts().unstack(fill_value=0))
 print(s3u.covered_any_barcoded_descendant.value_counts())
 print(s1.gap_category.value_counts()); print(s2a.gap_category.value_counts()); print(s3s.gap_category.value_counts())
+if s4u is not None:
+    print(s4u.groupby('scheme').covered_any_barcoded_descendant.value_counts().unstack(fill_value=0))
+    for sc in SCHEMES: print(sc, s4s[s4s['in_'+sc].eq('Y')].gap_category.value_counts().to_dict())

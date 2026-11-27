@@ -13,6 +13,7 @@ The script runs three analyses:
    - **(a) All species within reported taxa.** Each RICT taxon is expanded to its freshwater UKSI species, giving a long table (taxon × species) and a de-duplicated species list with TL flags.
    - **(b) Taxa at the level reported.** One row per RICT taxon per TL. A taxon counts as **covered** if at least one freshwater UKSI species within it has BOLD records.
 3. **Morphological sample identifications mapped to UKSI.** The same two views as analysis 2 (taxa as reported, and contained species).
+4. **EA identification levels (optional, `--ea`).** For the Environment Agency's Business-as-Usual (BAU) analysis, WHPT and LIFE, each taxon is assessed at the level that scheme identifies it. Where BAU identifies a family to species, every freshwater UKSI species in the family is its own unit.
 
 ## Requirements
 
@@ -31,6 +32,7 @@ pip install pandas openpyxl
 | UKSI SQLite database | `--uksi-db` | `uksi_processing/uksi_db/<date>/uksi.db` | Built by `uksi_import.py`. Tables used: `taxa`, `names`, `freshbase_resolved`, `ukceh_freshwater_resolved`. |
 | BOLD COI gap analysis | `--gap` | `final_result/<date>_bold_coi_gap_analysis.tsv` | Output of `gap_analysis.py`, with the UKSI export columns (`taxon_version_key`, `organism_key`, taxonomy, `freshbase`, `ukceh_freshwater_list`, `freshwater`, `species_status`, `bags_grade`, `issues`, `synonyms`, `other_names`, …). |
 | RICT taxon list | `--rict` | Project data (not in repo) | TSV export of the RICT taxon list. Required columns: `Taxonomic Level` (e.g. `TL4 - RIVPACS species`), `NBN_Code`, `NBN_Name`, `Maitland_Code`, `Maitland_Name`, `Furse_Code`, `Furse_Name`. Abundance and site columns are ignored. |
+| EA identification levels | `--ea` (optional) | Project data (not in repo) | TSV with columns `Row`, `Phylum`, `Class`, `Order/Subclass`, `Taxonomic group`, then the BAU, WHPT and LIFE levels (e.g. `Species`, `Family`, `Class`, `Tribe`, `N/A`). Read by position, so header wording may vary. |
 | Morphological identifications | `--morpho` | Project data (not in repo) | TSV with columns `Taxon`, `Phylum`, `Class`, `Order`, `Family`, `WHPT_Family`. One row per taxon; the `Family` column is used to disambiguate homonyms. |
 
 The 2026 run used project copies :
@@ -49,6 +51,7 @@ python macroinvert_processing/macroinvert_gap_analysis.py \
     --gap final_result/2026-09-15_bold_coi_gap_analysis.tsv \
     --rict "path/to/RICT taxon list June 2020.tsv" \
     --morpho path/to/Morpho_data.tsv \
+    --ea path/to/EA_BAU_WHPT_LIFE_taxa.tsv \
     --output path/to/UKCEH_macroinvert_COI_gap_analysis.xlsx
 ```
 
@@ -62,6 +65,7 @@ A full run takes about 1–2 minutes with a warm Catalogue of Life cache. The fi
 | `--gap` | Yes | — | BOLD COI gap analysis TSV |
 | `--rict` | Yes | — | RICT taxon list TSV |
 | `--morpho` | Yes | — | Morphological identifications TSV |
+| `--ea` | No | — | EA identification-level TSV; adds analysis 4 |
 | `--output` | Yes | — | Output `.xlsx` path |
 | `--col-cache` | No | `col_cache.json` beside the script | JSON cache of Catalogue of Life API responses. It is gitignored because it is large and can be regenerated. |
 | `--offline` | No | off | Use only the cache and make no network calls. Taxa not in the cache get no COL-derived members. |
@@ -85,6 +89,8 @@ Catalogue of Life is rebuilt monthly (`3LR` = latest release), so COL-derived me
 | `2b_RICT_taxa_as_reported` | RICT taxon × TL | UKSI mapping, counts per gap category, `covered_any_barcoded_descendant`, and lists of missing, interim-BIN and barcoded species. Single-species taxa also get `single_species_gap_category` and `single_species_bags_grade`. |
 | `3_Morpho_taxa_as_reported` | morpho taxon | As 2b |
 | `3_Morpho_species` | UKSI species | Species contained in morpho taxa, with the list of morpho taxa containing each |
+| `4_EA_units_as_scored` | EA unit × scheme | Only with `--ea`. One row per unit at the level BAU, WHPT or LIFE identifies it, with the coverage columns of 2b |
+| `4_EA_species` | UKSI species | Only with `--ea`. Species within EA taxa, with the BAU/WHPT/LIFE unit each falls in, `in_BAU`/`in_WHPT`/`in_LIFE` flags and chironomid subfamily/tribe |
 | `Linkage_UKSI` | source taxon | Source code and name → UKSI recommended TVK, name, authority, rank, organism key, redundant flag, member TVKs, phylum/class/order/family, `match_method`, `match_note` |
 | `UKSI_synonyms` | UKSI Latin name | Every recommended and non-recommended Latin name, with its name TVK, for every TVK used in the workbook |
 
@@ -182,6 +188,20 @@ There is a manual mapping, `MANUAL` in the script, for informal or legacy-sense 
 
 Add entries here if a new list uses other informal groupings.
 
+### EA identification levels (analysis 4)
+
+The EA list is reconciled before analysis. The rules are in the `# 4. EA identification levels` block of the script:
+
+- **Cleaning.** Duplicate `Taxonomic group` rows are dropped (the 2026 list had a second Pleidae row). "Ecnomidaea" is read as Ecnomidae. `N/A` and blank mean the taxon is not scored by that scheme.
+- **LIFE additions (`ADD`).** Margaritiferidae, Mysidae, Talitridae, Chirocephalidae, Triopsidae and *Argyroneta aquatica* are scored by LIFE (RICT report SNIFFER WFD72C, Appendix II) but absent from the EA list, so they are added for LIFE only. The RICT table's "Agelinidae" is Agelenidae, the water spider's former family.
+- **EA family concepts.** Hydrobiidae includes Tateidae (`EXTRA`). "(incl. non-native species)" on Astacidae is read as including Cambaridae. Ancylidae (*Ancylus* group) species are removed from Planorbidae, as in the WHPT table. `(= synonym)` text is ignored.
+- **BAU mixed levels:**
+  - Sphaeriidae is identified to species except *Pisidium* s.l. (*Pisidium*, *Euglesa*, *Odhneripisidium*; `PIS`), which is one genus-group unit.
+  - The crane-fly composite is one family-group unit plus species of the genera in `TIPG` (*Tipula*, *Dicranota*, *Pedicia*, *Pilaria*, *Antocha*, *Eloeophila*, *Hexatoma*).
+  - Chironomidae is split into Tanypodinae, Diamesinae, Prodiamesinae and Orthocladiinae, the Chironominae tribes Chironomini and Tanytarsini, and every other subfamily as its own unit.
+- **Chironomid placement.** Each species's subfamily and tribe comes from the Catalogue of Life classification of its genus, falling back to the species. Genera COL lists without a subfamily are placed from `CHI_MANUAL`: *Virgatanytarsus* and *Stempellina* in Tanytarsini, *Diplocladius* and *Hydrosmittia* in Orthocladiinae, *Schineriella* in Tanypodinae. COL's misspelling "Podominae" is corrected to Podonominae. The subfamily and tribe are added to the freshbase and EA species sheets.
+- **Checking a new EA list.** The 2026 WHPT column matched the UKTAG WHPT method statement (May 2021, Appendix 1) exactly. If the EA list is revised, compare its WHPT and LIFE columns with the current published tables before rerunning, and update `ADD`, `EXTRA`, `PIS`, `TIPG` and `CHI_MANUAL` as needed.
+
 ### Known unassessable taxa (2026 run)
 
 These get `No UKSI species in gap file` and need checking directly in BOLD:
@@ -209,11 +229,11 @@ These get `No UKSI species in gap file` and need checking directly in BOLD:
 
 **Many `NBN code (UKSI TVK)` matches suddenly become name matches.** The UKSI release may have changed recommended names. This is expected, and the notes record it.
 
-**COL errors or timeouts.** Failed calls are cached as errors. Delete the affected entries, or the whole `col_cache.json`, and rerun online.
+**COL errors or timeouts.** ChecklistBank rate-limits bursts of requests (HTTP 429). The script waits and retries up to eight times, and never caches or reuses failed calls, so rerunning online fills any gaps. If many chironomids show `Chironomidae (subfamily not resolved in COL)`, rerun online.
 
 **Summary sheet shows zeros or blanks.** Open the workbook in desktop Excel; formulas without cached values are calculated on open.
 
 ## Author
 
 Ben Price / Claude
-Date: 2026-10-22
+Date: 2026-10-22 (EA analysis added 2026-11-27)

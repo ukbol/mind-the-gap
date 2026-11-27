@@ -16,3 +16,5 @@ bold_processing/bold_ncbi_merge/bold_ncbi_rbcl_merged.tsv
 
 # macroinvert_processing: Catalogue of Life API cache (large, regenerable)
 macroinvert_processing/col_cache.json
+*.db-shm
+*.db-wal
